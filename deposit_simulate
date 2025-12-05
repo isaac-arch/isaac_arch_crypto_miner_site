@@ -1,0 +1,59 @@
+<?php
+// deposit_simulate.php
+include_once 'helpers.php';
+header('Content-Type: application/json');
+
+$token = ensure_session_token($conn);
+$raw = file_get_contents('php://input');
+$data = json_decode($raw, true);
+
+if (!$data) { echo json_encode(['success'=>false,'error'=>'Invalid request']); exit; }
+
+$type = $data['type'] ?? '';
+$amount = floatval($data['amount'] ?? 0);
+if ($type === 'boost') {
+    if ($amount <= 0) { echo json_encode(['success'=>false,'error'=>'Invalid amount']); exit; }
+    // check balance
+    $s = $conn->prepare("SELECT balance, mining_rate_per_sec FROM sessions WHERE session_token = ?");
+    $s->bind_param('s', $token);
+    $s->execute();
+    $row = $s->get_result()->fetch_assoc();
+    $s->close();
+    if (!$row || floatval($row['balance']) < $amount) { echo json_encode(['success'=>false,'error'=>'Insufficient balance']); exit; }
+
+    // deduct balance
+    $u = $conn->prepare("UPDATE sessions SET balance = balance - ? WHERE session_token = ?");
+    $u->bind_param('ds', $amount, $token);
+    $u->execute();
+    $u->close();
+
+    // log deposit as 'boost' in deposits table for record
+    $ins = $conn->prepare("INSERT INTO deposits (session_token, amount, method) VALUES (?, ?, 'boost')");
+    $ins->bind_param('sd', $token, $amount);
+    $ins->execute();
+    $ins->close();
+
+    // set temporary increased rate: we will store boost end time in a simple file or table; to keep DB light, we will insert a special mining_log with action 'boost_start' and include expiry.
+    $boostAmount = 2; // multiplier
+    $expiry = date('Y-m-d H:i:s', time() + 30); // 30 seconds
+    $ins2 = $conn->prepare("INSERT INTO mining_logs (session_token, action, amount, leverage) VALUES (?, 'boost_start', ?, 0)");
+    $ins2->bind_param('sd', $token, $amount);
+    $ins2->execute();
+    $ins2->close();
+
+    // store boost info in session via a simple file (or set a session var)
+    $_SESSION['boost_until'] = time() + 30;
+    $_SESSION['boost_multiplier'] = $boostAmount;
+
+    // respond with new balance
+    $s2 = $conn->prepare("SELECT balance FROM sessions WHERE session_token = ?");
+    $s2->bind_param('s', $token);
+    $s2->execute();
+    $bal = $s2->get_result()->fetch_assoc()['balance'];
+    $s2->close();
+
+    echo json_encode(['success'=>true,'balance'=>floatval($bal)]);
+    exit;
+}
+
+echo json_encode(['success'=>false,'error'=>'Unknown type']);
